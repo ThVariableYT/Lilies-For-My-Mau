@@ -6,15 +6,39 @@
 <title>A Lily For My Love</title>
 <style>
   html,body{margin:0;height:100%;background:#000;overflow:hidden}
-  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:manipulation}
+  .lily-hint{
+    position:fixed;left:50%;bottom:max(20px,env(safe-area-inset-bottom,20px));
+    transform:translateX(-50%);z-index:2;
+    font:italic 400 13px/1.4 Georgia,'Times New Roman',serif;
+    letter-spacing:.18em;text-transform:lowercase;
+    color:rgba(255,219,232,.42);text-decoration:none;
+    padding:8px 16px;border-radius:999px;
+    transition:color .3s ease,background-color .3s ease;
+    -webkit-tap-highlight-color:transparent;
+  }
+  .lily-hint:hover,.lily-hint:focus-visible{
+    color:rgba(255,219,232,.88);background:rgba(209,18,69,.14);outline:none;
+  }
+  .fade-veil{
+    position:fixed;inset:0;z-index:5;background:#000;
+    opacity:0;pointer-events:none;transition:opacity .38s ease;
+  }
+  .fade-veil.active{opacity:1;pointer-events:auto}
+  @media (prefers-reduced-motion:reduce){
+    .lily-hint,.fade-veil{transition:none}
+  }
 </style>
 </head>
 <body>
-<canvas id="gl"></canvas>
+<canvas id="gl" aria-label="Interactive animated lilies; tap or click a lily to open a note"></canvas>
+<a class="lily-hint" href="note.html">tap a lily</a>
+<div class="fade-veil" id="veil" aria-hidden="true"></div>
 <script>
 
 const TAU = Math.PI * 2;
 const cv = document.getElementById('gl');
+const veil = document.getElementById('veil');
 const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
 
 let _s = 20261110;
@@ -28,7 +52,8 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 const LIGHT = norm([-0.35, 0.55, 0.78]);
 
 const PTS = [], HAIR = [], CONN = [];
-const surfSamples = [];               
+const surfSamples = [];
+const lilyHitSamples = [];
 function put(arr, p, c, v, seed, flag) { arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], seed, flag); }
 
 function frame(center, axis) {
@@ -119,6 +144,7 @@ function addPetal(fr, o, mode, nPts, nHair) {
     c = [Math.min(1, c[0] * sh), Math.min(1, c[1] * sh), Math.min(1, c[2] * sh)];
     put(PTS, W, c, [0, 0, 0], rand(), 0);
     if (i % 14 === 0) surfSamples.push(W);
+    if (mode !== 'leaf' && i % 180 === 0) lilyHitSamples.push(W);
   }
   for (let i = 0; i < nHair; i++) {
     const u = 0.06 + 0.94 * Math.pow(rand(), 0.8), v = rand() < 0.5 ? -1 : 1;
@@ -173,6 +199,7 @@ function addStamens(fr, L) {
 function addLily(center, axis, L, opts = {}) {
   const fr = frame(center, axis), base = rnd(0, TAU), droop = !!opts.wilt;
   const n = opts.n || 15000;
+  lilyHitSamples.push(center);
   for (let k = 0; k < 2; k++) for (let i = 0; i < 3; i++) {
     const az = base + i * TAU / 3 + (k ? TAU / 6 : 0) + rnd(-.12, .12);
     addPetal(fr, petalOpts(L, az, k === 1, droop), droop ? 'wilt' : 'lily', k ? n : n * 0.8 | 0, droop ? 400 : 700);
@@ -187,6 +214,7 @@ function addLeaf(origin, axis, az, L) {
 
 function addBud(center, axis, L) {
   const fr = frame(center, axis);
+  lilyHitSamples.push(center);
   for (let i = 0; i < 9000; i++) {
     const s = rand(), th = rnd(0, TAU), rib = Math.cos(3 * th);
     const rad = 0.17 * L * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.72)), 0.8) * (1 + 0.1 * rib);
@@ -197,6 +225,7 @@ function addBud(center, axis, L) {
     const sh = (0.3 + 0.8 * Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2])) * rnd(0.85, 1.15);
     put(PTS, p, c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
     if (i % 14 === 0) surfSamples.push(p);
+    if (i % 180 === 0) lilyHitSamples.push(p);
     if (i % 22 === 0) {
       const d = fr.dir(norm([Math.cos(th) + rnd(-.4, .4), Math.sin(th) + rnd(-.4, .4), rnd(-.3, .5)])).map(x => x * L * rnd(0.02, 0.05));
       const seed = rand(); put(HAIR, p, [0.9, 0.88, 0.5], d, seed, 0); put(HAIR, p, [1, 1, 0.85], d, seed, 1);
@@ -307,24 +336,84 @@ function resize() {
 addEventListener('resize', resize); resize();
 
 const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
-addEventListener('pointermove', e => { mouse.tx = e.clientX / W * 2 - 1; mouse.ty = e.clientY / H * 2 - 1; });
+let curR = [1, 0, 0, 0, 1, 0, 0, 0, 1], curF = 1, curAsp = 1;
+const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+let navigating = false;
+
+function isOverLily(clientX, clientY) {
+  const hitR = Math.max(28, Math.min(W, H) * 0.045);
+  const hitR2 = hitR * hitR;
+  for (let i = 0; i < lilyHitSamples.length; i++) {
+    const p = lilyHitSamples[i];
+    const qx = curR[0] * p[0] + curR[3] * p[1] + curR[6] * p[2];
+    const qy = curR[1] * p[0] + curR[4] * p[1] + curR[7] * p[2];
+    const qz = curR[2] * p[0] + curR[5] * p[1] + curR[8] * p[2];
+    const w = 6.0 - qz;
+    if (w <= 0.1) continue;
+    const ndcX = (qx * curF / curAsp) / w;
+    const ndcY = ((qy + 0.22) * curF) / w;
+    const sx = (ndcX * 0.5 + 0.5) * W;
+    const sy = (0.5 - ndcY * 0.5) * H;
+    const dx = clientX - sx, dy = clientY - sy;
+    if (dx * dx + dy * dy <= hitR2) return true;
+  }
+  return false;
+}
+
+function goToNote() {
+  if (navigating) return;
+  navigating = true;
+  if (prefersReducedMotion) {
+    window.location.href = 'note.html';
+    return;
+  }
+  veil.classList.add('active');
+  setTimeout(() => { window.location.href = 'note.html'; }, 360);
+}
+
+addEventListener('pageshow', e => {
+  if (e.persisted) {
+    navigating = false;
+    veil.classList.remove('active');
+  }
+});
+
+let downPos = null;
+cv.addEventListener('pointerdown', e => {
+  downPos = { x: e.clientX, y: e.clientY };
+  mouse.tx = e.clientX / W * 2 - 1;
+  mouse.ty = e.clientY / H * 2 - 1;
+});
+addEventListener('pointermove', e => {
+  mouse.tx = e.clientX / W * 2 - 1;
+  mouse.ty = e.clientY / H * 2 - 1;
+  cv.style.cursor = isOverLily(e.clientX, e.clientY) ? 'pointer' : '';
+});
+cv.addEventListener('click', e => {
+  if (downPos && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 16) return;
+  if (isOverLily(e.clientX, e.clientY)) goToNote();
+});
+
 let paused = false, t = 0, last = performance.now();
 addEventListener('keydown', e => { if (e.key === ' ') { paused = !paused; e.preventDefault(); } });
 
 function frameLoop(now) {
-  const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!paused) t += dt;
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!paused && !prefersReducedMotion) t += dt;
   mouse.x += (mouse.tx - mouse.x) * 0.05; mouse.y += (mouse.ty - mouse.y) * 0.05;
   const ay = Math.sin(t * 0.23) * 0.10 + mouse.x * 0.28, ax = Math.sin(t * 0.17 + 1) * 0.04 + mouse.y * 0.16;
   const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
   // R = Rx * Ry  (column-major)
   const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
   const asp = cv.width / cv.height;
+  const f = Math.min(6 / 2.0, 6 * asp / 1.8);
+  curR = R; curF = f; curAsp = asp;
+
   gl.depthMask(true);   // must be on, or the depth buffer is never cleared
   gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
   gl.uniformMatrix3fv(U.uR, false, R);
   gl.uniform1f(U.uT, t); gl.uniform1f(U.uAsp, asp);
-  gl.uniform1f(U.uF, Math.min(6 / 2.0, 6 * asp / 1.8));
+  gl.uniform1f(U.uF, f);
   gl.uniform1f(U.uPs, Math.max(1.6, Math.min(cv.height, cv.width * 1.2) / 900 * 2.5));
   gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
 
